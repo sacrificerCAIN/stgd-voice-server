@@ -116,7 +116,7 @@ public class ChatWsHandler extends SimpleChannelInboundHandler<TextWebSocketFram
                 case 4:  handlePrivateMessage(ctx, message); break;
                 case 5:  handleBroadcast(ctx, message); break;
                 case 6:  handleJoinRoom(ctx, message); break;
-                case 7:  handleLogout(); break;
+                case 7:  handleLogout(ctx); break;
                 case 8:  handleGetAllRoomUsers(); break;
                 case 9:  handleGetRoomList(); break;
                 // type=10/11/12 已从 WebSocket 移除，房间管理请通过 HTTP REST 接口（需登录）
@@ -136,6 +136,11 @@ public class ChatWsHandler extends SimpleChannelInboundHandler<TextWebSocketFram
             return;
         }
         String actualName = connectManager.registerWsUser(this.wsId, userName);
+        if (actualName == null) {
+            // 会话已被注销（如已登出/被踢下线），不能返回虚假的登录成功响应
+            sendSystem(ctx, "登录失败，连接会话已失效，请刷新重连");
+            return;
+        }
         Map<String, Object> resp = JsonUtil.newMap();
         resp.put("type", "login");
         resp.put("userId", this.wsId);
@@ -228,11 +233,15 @@ public class ChatWsHandler extends SimpleChannelInboundHandler<TextWebSocketFram
         connectManager.broadcastToAllWs(text);
     }
 
-    private void handleLogout() {
-        if (this.wsId != null) {
+    private void handleLogout(ChannelHandlerContext ctx) {
+        String wsId = this.wsId;
+        this.wsId = null;
+        if (wsId != null) {
             // removeWsChannel 内部已广播 userLeft 增量事件，无需再做全员全量广播
-            connectManager.removeWsChannel(this.wsId);
+            connectManager.removeWsChannel(wsId);
         }
+        // 登出即结束本连接：关闭 WebSocket，避免会话注销后同一连接继续复用
+        ctx.close();
     }
 
     private void handleGetAllRoomUsers() {

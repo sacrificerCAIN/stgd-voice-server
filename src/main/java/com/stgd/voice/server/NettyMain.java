@@ -149,9 +149,13 @@ public class NettyMain {
 						// === 黑名单拦截：直接返回 403 Forbidden 并关闭连接
 						String reason = rejectIfBlacklisted(ch);
 						if (reason != null) {
-							String resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: " + reason.length() + "\r\nConnection: close\r\n\r\n" + reason;
-							ch.writeAndFlush(io.netty.buffer.Unpooled.copiedBuffer(
-								resp.getBytes(CharsetUtil.UTF_8))).addListener(
+							// 响应体含中文：Content-Length 必须取 UTF-8 编码后的字节数，否则客户端会截断响应
+							byte[] body = reason.getBytes(CharsetUtil.UTF_8);
+							byte[] head = ("HTTP/1.1 403 Forbidden\r\n"
+								+ "Content-Type: text/plain; charset=UTF-8\r\n"
+								+ "Content-Length: " + body.length + "\r\n"
+								+ "Connection: close\r\n\r\n").getBytes(CharsetUtil.US_ASCII);
+							ch.writeAndFlush(io.netty.buffer.Unpooled.wrappedBuffer(head, body)).addListener(
 									io.netty.channel.ChannelFutureListener.CLOSE);
 							return;
 						}

@@ -71,6 +71,11 @@ public class TextHandler extends SimpleChannelInboundHandler<String> {
 		ChannelId channelId = ctx.channel().id();
 		try {
 			Message message = JsonUtil.parse(messageString, Message.class);
+			if (message == null || message.getType() == null) {
+				// 空消息或缺少 type 字段：按无法解析处理，避免 NPE 落入通用异常分支
+				connectManager.publishOne(channelId.asLongText(), "你在说啥我听不懂\n");
+				return;
+			}
 			messageStrategyFactory.getStrategyByMessage(message.getType()).handleMessage(ctx, message);
 		} catch (JsonProcessingException jsonException) {
 			connectManager.publishOne(channelId.asLongText(), "你在说啥我听不懂\n");

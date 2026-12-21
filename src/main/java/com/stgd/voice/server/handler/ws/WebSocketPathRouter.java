@@ -12,7 +12,7 @@ import io.netty.handler.codec.http.FullHttpRequest;
  * 工作方式：
  *   读取第一个 HTTP 请求（升级请求），根据 uri 动态地把对应 WebSocket 处理器
  *   注入到 pipeline 中；然后把请求继续交给协议处理器完成升级。
- *   自己会在注入完成后从 pipeline 里移除（self-remove）。
+ *   注入仅执行一次，随后本 router 会从 pipeline 里移除（self-remove）。
  */
 public class WebSocketPathRouter extends ChannelInboundHandlerAdapter {
 
@@ -20,6 +20,8 @@ public class WebSocketPathRouter extends ChannelInboundHandlerAdapter {
     private final SystemLogWsHandler logHandler;
     private final Runnable installChatProtocol;
     private final Runnable installLogProtocol;
+    /** 子协议处理器是否已安装，防止同一连接重复请求时重复追加 handler */
+    private boolean protocolInstalled;
 
     public WebSocketPathRouter(ChatWsHandler chatHandler,
                                SystemLogWsHandler logHandler,
@@ -41,26 +43,37 @@ public class WebSocketPathRouter extends ChannelInboundHandlerAdapter {
             boolean isLog  = uri != null && (uri.startsWith("/ws/system-log") || uri.startsWith("/ws/system-log/"));
 
             if (isChat) {
-                installChatProtocol.run();
+                installOnce(installChatProtocol);
                 // ChatWsHandshaker 是 ChatWsHandler 的前置，必须在 ChatWsHandler 前插入；
-                // 但我们这里已在 NettyMain 里一并插入 ChatWsHandshaker + ChatWsHandler（通过
-                // installChatProtocol），因此直接把请求转发即可。
+                // installChatProtocol 已一并插入 ChatWsHandshaker + ChatWsHandler，直接把请求转发即可。
                 ctx.fireChannelRead(msg);
+                // 注入完成后移除自己：后续帧不再经过本 router
+                ctx.pipeline().remove(this);
                 return;
             }
             if (isLog) {
-                installLogProtocol.run();
+                installOnce(installLogProtocol);
                 ctx.fireChannelRead(msg);
+                ctx.pipeline().remove(this);
                 return;
             }
 
-            // 其它路径：简单拒绝并关闭
+            // 其它路径：释放聚合后的请求（避免 ByteBuf 泄漏），拒绝并关闭连接
+            req.release();
             ctx.writeAndFlush(new io.netty.handler.codec.http.DefaultFullHttpResponse(
                     io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
-                    io.netty.handler.codec.http.HttpResponseStatus.BAD_GATEWAY));
-            ctx.close();
+                    io.netty.handler.codec.http.HttpResponseStatus.BAD_GATEWAY))
+                    .addListener(io.netty.channel.ChannelFutureListener.CLOSE);
+            ctx.pipeline().remove(this);
             return;
         }
         ctx.fireChannelRead(msg);
+    }
+
+    /** 仅首次请求时安装子协议处理器；后续请求（含同连接重试）不会重复追加 handler */
+    private void installOnce(Runnable installer) {
+        if (protocolInstalled) return;
+        protocolInstalled = true;
+        installer.run();
     }
 }

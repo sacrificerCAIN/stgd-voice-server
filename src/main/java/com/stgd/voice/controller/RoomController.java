@@ -35,10 +35,16 @@ public class RoomController {
 	@RequireAdminLogin
 	public Map<String, Object> insertRoom(@RequestBody Room room) {
 		Map<String, Object> response = new HashMap<>();
+		if (room == null) {
+			response.put("success", false);
+			response.put("message", "房间信息不能为空");
+			return response;
+		}
+		// 先落库：只有数据库写入成功后才更新内存并广播，避免失败时内存出现“幽灵房间”
 		int result = roomMapper.insert(room);
-		connectManager.addRoom(room);
-		connectManager.broadcastRoomList();
 		if (result > 0) {
+			connectManager.addRoom(room);
+			connectManager.broadcastRoomList();
 			logPublisher.publish("room", null, room.getName(),
 					"新增房间 [" + room.getName() + "]");
 			response.put("success", true);
@@ -55,12 +61,22 @@ public class RoomController {
 	@RequireAdminLogin
 	public Map<String, Object> removeRoom(@RequestBody Room room) {
 		Map<String, Object> response = new HashMap<>();
+		if (room == null || room.getId() == null) {
+			response.put("success", false);
+			response.put("message", "房间ID不能为空");
+			return response;
+		}
 		String removedName = room.getName();
-		connectManager.removeRoom(room.getId());
+		if (removedName == null) {
+			Room cached = connectManager.findRoomById(room.getId());
+			if (cached != null) {
+				removedName = cached.getName();
+			}
+		}
+		// 先删库：只有数据库删除成功后才清理内存，由 connectManager.removeRoom 统一广播房间/成员状态
 		int result = roomMapper.deleteById(room.getId());
-		connectManager.broadcastRoomList();
-		connectManager.broadcastAllRoomUsers();
 		if (result > 0) {
+			connectManager.removeRoom(room.getId());
 			logPublisher.publish("room", null, removedName,
 					"删除房间 [" + (removedName != null ? removedName : "#" + room.getId()) + "]");
 			response.put("success", true);

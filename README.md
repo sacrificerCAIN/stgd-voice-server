@@ -270,7 +270,7 @@ src/main/java/com/stgd/voice/
 | **4** | 私聊消息 | `targetUserId`, `payload` |
 | **5** | 全服广播 | `payload`（需要已设置昵称） |
 | **6** | 加入房间 | `targetRoomId`, `password` |
-| **7** | 登出 | - |
+| **7** | 登出（注销会话并关闭连接） | - |
 | **8** | 获取全量房间-用户信息 | - |
 | **9** | 获取房间列表 | - |
 | **10** | 添加房间（仅 super） | `roomName`, `password` |
