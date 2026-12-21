@@ -24,8 +24,8 @@ import java.util.Set;
  * 连接/用户/房间管理门面，同时支持 Netty TCP 客户端和 WebSocket 浏览器客户端。
  * 对外保持原有统一入口，内部按职责委托给各专职组件：
  *   - {@link TcpConnectionManager}：TCP 连接与用户映射、TCP 文本发送；
- *   - {@link WsChannelManager}：WebSocket 通道映射、慢客户端待发队列与帧发送；
- *   - {@link WsSessionManager}：WebSocket 会话状态（昵称/所在房间/首次连接时间）；
+ *   - {@link WsChannelManager}：WebSocket 帧编码/发送与慢客户端待发队列；
+ *   - {@link WsSessionManager}：WebSocket 会话注册表（每个连接一个 WsSession，统一承载通道/昵称/所在房间/首次连接时间/待发队列）；
  *   - {@link RoomManager}：房间内存注册表与启动加载；
  *   - {@link MessageBroadcaster}：广播线程池、房间消息/状态广播与快照构建。
  * 仅跨组件的业务流程（进出房间、断线清理、踢人、解散房间等）在本类中编排。
@@ -168,10 +168,9 @@ public class ConnectManager {
 
 	// ==================== WebSocket 连接 ====================
 
-	/** 注册一个 WebSocket 连接（连接建立时调用） */
+	/** 注册一个 WebSocket 连接（连接建立时调用，创建统一会话并记录首次连接时间） */
 	public void addWsChannel(String wsId, Channel wsChannel) {
-		wsChannelManager.addChannel(wsId, wsChannel);
-		wsSessionManager.markFirstSeenIfAbsent(wsId);
+		wsSessionManager.registerSession(wsId, wsChannel);
 	}
 
 	/** 尝试从 Netty Channel 获取远程客户端的 IP（IPv4/IPv6） */
@@ -182,10 +181,10 @@ public class ConnectManager {
 	/** 移除一个 WebSocket 连接（连接关闭时调用，自动退出所在房间、清除用户信息） */
 	public void removeWsChannel(String wsId) {
 		if (wsId == null) return;
-		wsChannelManager.removeChannel(wsId);
-		wsSessionManager.removeFirstSeen(wsId);
-		String userName = wsSessionManager.removeUserName(wsId);
-		Integer roomId = wsSessionManager.removeRoomId(wsId);
+		WsSession session = wsSessionManager.removeSession(wsId);
+		if (session == null) return;
+		String userName = session.userName;
+		Integer roomId = session.roomId;
 		if (roomId != null) {
 			Room room = roomManager.findRoomById(roomId);
 			if (room != null) {
@@ -204,8 +203,8 @@ public class ConnectManager {
 		if (logPublisher != null && userName != null) {
 			logPublisher.publish("logout", userName, null, userName + " 登出系统");
 		}
-		// 清理该 Channel 的慢客户端待发缓冲（释放未发出的 ByteBuf）
-		wsChannelManager.clearPendingSends(wsId);
+		// 清理该会话的慢客户端待发缓冲（释放未发出的 ByteBuf）
+		wsChannelManager.clearPendingSends(session);
 	}
 
 	/** 查找指定 WebSocket Channel 对应的 wsId（供 handler 内部回查，O(1) 反向映射） */
@@ -280,39 +279,35 @@ public class ConnectManager {
 	 */
 	public void joinWsRoom(String wsId, Integer targetRoomId) {
 		if (wsId == null || targetRoomId == null) return;
-		if (!wsSessionManager.hasUser(wsId)) return;
+		WsSession session = wsSessionManager.getSession(wsId);
+		if (session == null || session.userName == null) return;
 		Room targetRoom = roomManager.findRoomById(targetRoomId);
 		if (targetRoom == null) return;
+		String userName = session.userName;
 
 		// 如果当前已在某个房间，先离开
-		Integer oldRoomId = wsSessionManager.getRoomId(wsId);
+		Integer oldRoomId = session.roomId;
 		if (oldRoomId != null && !oldRoomId.equals(targetRoomId)) {
 			Room oldRoom = roomManager.findRoomById(oldRoomId);
 			if (oldRoom != null) {
 				oldRoom.removeUser(wsId);
-				String userName = wsSessionManager.getUserName(wsId);
-				if (userName != null) {
-					messageBroadcaster.publishRoomSystemWs(oldRoomId, userName + " 离开了房间", wsId);
-					// 切房在协议层表现为「先离开旧房间再进入新房间」：同步广播 userLeft，
-					// 避免其它客户端在 roomUsers 全量快照到达前把该用户同时算在旧房间里
-					messageBroadcaster.broadcastUserLeft(oldRoomId, wsId, userName);
-				}
+				messageBroadcaster.publishRoomSystemWs(oldRoomId, userName + " 离开了房间", wsId);
+				// 切房在协议层表现为「先离开旧房间再进入新房间」：同步广播 userLeft，
+				// 避免其它客户端在 roomUsers 全量快照到达前把该用户同时算在旧房间里
+				messageBroadcaster.broadcastUserLeft(oldRoomId, wsId, userName);
 			}
 		}
 
 		// 加入新房间
 		targetRoom.addUser(wsId);
-		wsSessionManager.bindRoom(wsId, targetRoomId);
-		String userName = wsSessionManager.getUserName(wsId);
-		if (userName != null) {
-			messageBroadcaster.publishRoomSystemWs(targetRoomId, userName + " 加入了房间", wsId);
-			// 系统日志：加入房间（dashboard 会显示）
-			if (logPublisher != null) {
-				logPublisher.publish("join", userName, targetRoom.getName(),
-					userName + " 加入房间 [" + targetRoom.getName() + "]");
-			}
-			messageBroadcaster.broadcastUserJoined(targetRoomId, wsId, userName);
+		session.roomId = targetRoomId;
+		messageBroadcaster.publishRoomSystemWs(targetRoomId, userName + " 加入了房间", wsId);
+		// 系统日志：加入房间（dashboard 会显示）
+		if (logPublisher != null) {
+			logPublisher.publish("join", userName, targetRoom.getName(),
+				userName + " 加入房间 [" + targetRoom.getName() + "]");
 		}
+		messageBroadcaster.broadcastUserJoined(targetRoomId, wsId, userName);
 	}
 
 	/** 获取指定 wsId 所在的房间 ID */
@@ -376,15 +371,16 @@ public class ConnectManager {
 		if (ids == null) return result;
 		for (String idStr : ids) {
 			if (idStr == null) continue;
-			Channel ch = wsChannelManager.getChannel(idStr);
+			// 一次会话查找拿到通道/昵称/首次连接时间，避免多次 Map 查询
+			WsSession session = wsSessionManager.getSession(idStr);
+			Channel ch = session == null ? null : session.channel;
 			if (ch == null || !ch.isActive()) continue;
-			String un = wsSessionManager.getUserName(idStr);
-			Long firstSeen = wsSessionManager.getFirstSeen(idStr);
+			String un = session.userName;
 			Map<String, Object> u = JsonUtil.newMap();
 			u.put("userId", idStr);
 			u.put("userName", un == null ? "(未命名)" : un);
 			u.put("ip", wsChannelManager.getIp(ch));
-			u.put("firstSeenTs", firstSeen == null ? System.currentTimeMillis() : firstSeen);
+			u.put("firstSeenTs", session.firstSeenTs);
 			result.add(u);
 		}
 		return result;
@@ -395,9 +391,11 @@ public class ConnectManager {
 	 * 返回：true = 成功找到并关闭，false = 找不到该用户
 	 */
 	public boolean kickWsUser(String wsId) {
-		if (wsId == null || !wsChannelManager.contains(wsId)) return false;
-		String userName = wsSessionManager.getUserName(wsId);
-		Channel ch = wsChannelManager.getChannel(wsId);
+		if (wsId == null) return false;
+		WsSession session = wsSessionManager.getSession(wsId);
+		if (session == null) return false;
+		String userName = session.userName;
+		Channel ch = session.channel;
 		try {
 			if (ch != null && ch.isActive()) {
 				Map<String, Object> msg = JsonUtil.newMap();

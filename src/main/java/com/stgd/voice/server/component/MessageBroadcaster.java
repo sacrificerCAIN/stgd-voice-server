@@ -356,16 +356,14 @@ public class MessageBroadcaster {
 		if (sourceWsId == null || targetId == null) return;
 		String sourceName = wsSessionManager.getUserName(sourceWsId);
 
-		if (wsChannelManager.contains(targetId)) {
-			Map<String, Object> json = JsonUtil.newMap();
-			json.put("type", "private");
-			json.put("fromUserName", sourceName == null ? "未知" : sourceName);
-			json.put("fromUserId", sourceWsId);
-			json.put("payload", payload);
-			json.put("timestamp", System.currentTimeMillis());
-			wsChannelManager.sendToWs(targetId, JsonUtil.toJson(json));
-			return;
-		}
+		Map<String, Object> json = JsonUtil.newMap();
+		json.put("type", "private");
+		json.put("fromUserName", sourceName == null ? "未知" : sourceName);
+		json.put("fromUserId", sourceWsId);
+		json.put("payload", payload);
+		json.put("timestamp", System.currentTimeMillis());
+		// 一次会话查找同时完成在线判断与发送；返回 false 表示目标已下线
+		if (wsChannelManager.sendToWs(targetId, JsonUtil.toJson(json))) return;
 
 		// 对方不存在，告知发送方
 		wsChannelManager.sendWsOne(sourceWsId, "{\"type\":\"system\",\"payload\":\"对方已下线\"}");
