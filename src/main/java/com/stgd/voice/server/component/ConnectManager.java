@@ -258,12 +258,18 @@ public class ConnectManager {
 
 	// ==================== WebSocket 用户/房间会话 ====================
 
-	/** WebSocket 客户端设置昵称（类似 TCP 客户端 type=1 登录） */
+	/** WebSocket 客户端设置昵称（类似 TCP 客户端 type=1 登录，已在房间内时广播改名事件） */
 	public String registerWsUser(String wsId, String userName) {
 		String actualName = wsSessionManager.registerUserName(wsId, userName);
-		if (actualName != null && logPublisher != null) {
+		if (actualName == null) return null;
+		if (logPublisher != null) {
 			// 系统日志广播（dashboard 会显示）
 			logPublisher.publish("login", actualName, null, actualName + " 登录系统");
+		}
+		// 已在房间内改昵称：增量广播改名事件，避免房间用户列表继续展示旧昵称直到切房
+		Integer roomId = wsSessionManager.getRoomId(wsId);
+		if (roomId != null) {
+			messageBroadcaster.broadcastUserRenamed(roomId, wsId, actualName);
 		}
 		return actualName;
 	}

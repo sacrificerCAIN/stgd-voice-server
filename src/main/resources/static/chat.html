@@ -1199,6 +1199,8 @@
     } else if (type === 'userLeft') {
       handleUserLeft(data);
       syncPeersAfterRoomChange();
+    } else if (type === 'userRenamed') {
+      handleUserRenamed(data);
     } else if (type === 'webrtc') {
       handleWebRtcMessage(data);
     }
@@ -1388,6 +1390,18 @@
     if (!room) return;
     room.users = room.users.filter(u => u.userId !== data.userId);
     room.userNum = room.users.length;
+    renderRoomUsers();
+  }
+
+  // 用户改名：就地更新房间用户列表中的昵称，无需等待全量快照或切换房间
+  function handleUserRenamed(data) {
+    if (!data || data.roomId == null || !data.userId) return;
+    const room = roomUserMap[data.roomId];
+    if (!room || !Array.isArray(room.users)) return;
+    const u = room.users.find(item => item.userId === data.userId);
+    // 列表中暂无该用户（快照未到达）：丢弃即可，后续全量推送会带上新昵称
+    if (!u) return;
+    u.userName = data.userName;
     renderRoomUsers();
   }
 

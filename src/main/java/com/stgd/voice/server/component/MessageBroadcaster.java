@@ -275,7 +275,7 @@ public class MessageBroadcaster {
 		wsChannelManager.broadcastEncodedText(room.getUserChannelIdSet(), forwardText, sourceWsId);
 	}
 
-	// ==================== 房间内用户广播（roomUsers / userJoined / userLeft） ====================
+	// ==================== 房间内用户广播（roomUsers / userJoined / userLeft / userRenamed） ====================
 
 	/**
 	 * 向所有已登录的 WebSocket 客户端广播全量 "房间-用户"信息。
@@ -358,6 +358,17 @@ public class MessageBroadcaster {
 		if (roomId == null || userId == null) return;
 		Map<String, Object> msg = JsonUtil.newMap();
 		msg.put("type", "userLeft");
+		msg.put("roomId", roomId);
+		msg.put("userId", userId);
+		msg.put("userName", userName);
+		wsChannelManager.broadcastToAllWs(JsonUtil.toJson(msg));
+	}
+
+	/** 向所有已登录 WebSocket 客户端广播：某用户修改了昵称（客户端就地更新房间用户列表，无需全量快照） */
+	public void broadcastUserRenamed(Integer roomId, String userId, String userName) {
+		if (roomId == null || userId == null) return;
+		Map<String, Object> msg = JsonUtil.newMap();
+		msg.put("type", "userRenamed");
 		msg.put("roomId", roomId);
 		msg.put("userId", userId);
 		msg.put("userName", userName);
