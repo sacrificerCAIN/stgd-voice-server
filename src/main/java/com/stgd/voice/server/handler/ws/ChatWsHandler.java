@@ -76,6 +76,13 @@ public class ChatWsHandler extends SimpleChannelInboundHandler<TextWebSocketFram
     }
 
     @Override
+    public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
+        // 写缓冲从超水位恢复可写：唤醒该连接挂起的慢客户端待发队列
+        connectManager.onWsChannelWritable(ctx.channel());
+        super.channelWritabilityChanged(ctx);
+    }
+
+    @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
 //        cause.printStackTrace();
         if (this.wsId != null) {
@@ -217,11 +224,8 @@ public class ChatWsHandler extends SimpleChannelInboundHandler<TextWebSocketFram
         msg.put("payload", payload);
         msg.put("timestamp", System.currentTimeMillis());
         String text = JsonUtil.toJson(msg);
-        for (Channel ch : connectManager.getAllWsChannels()) {
-            if (ch != null && ch.isActive()) {
-                connectManager.sendToWs(ch, text);
-            }
-        }
+        // 整条广播只编码一次，所有连接共享；慢客户端由统一发送入口转入有界待发队列
+        connectManager.broadcastToAllWs(text);
     }
 
     private void handleLogout() {

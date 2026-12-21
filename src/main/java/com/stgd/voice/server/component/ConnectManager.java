@@ -6,6 +6,9 @@ import com.stgd.voice.model.entity.Room;
 import com.stgd.voice.model.entity.User;
 import com.stgd.voice.util.JsonUtil;
 import com.stgd.voice.ws.SystemLogPublisher;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
@@ -71,9 +74,9 @@ public class ConnectManager {
 	private static final long BROADCAST_MERGE_WINDOW_MS = 150L;
 
 	/**
-	 * 每个 WebSocket 连接待发送队列的容量。
-	 * 慢客户端（TCP 缓冲区写满）来不及消费时，队列不会无限增长；
-	 * 满了之后丢弃最旧的消息，优先保证最新的房间状态/聊天消息送达。
+	 * 每个 WebSocket 连接慢客户端待发队列的容量。
+	 * 仅当连接写缓冲超过高水位（isWritable()==false）时消息才进入该队列；
+	 * 队列满后丢弃最旧的消息，优先保证最新的房间状态/聊天消息送达。
 	 */
 	private static final int WS_QUEUE_CAPACITY = 256;
 
@@ -108,11 +111,20 @@ public class ConnectManager {
 	private final ConcurrentHashMap<String, Long> wsFirstSeenMap = new ConcurrentHashMap<>();
 
 
-	// ============ WebSocket 消息推送队列（保证每个 Channel 串行发送，避免并发写入） ============
-	// wsId -> 待发送消息队列（每个 Channel 独立一条有界队列，满时丢弃最旧消息）
-	private final ConcurrentHashMap<String, LinkedBlockingQueue<String>> wsMessageQueues = new ConcurrentHashMap<>();
-	// wsId -> 写标志（true = 已有写线程正在消费队列，false = 需要启动新的写线程）
-	private final ConcurrentHashMap<String, AtomicBoolean> wsWritingFlags = new ConcurrentHashMap<>();
+	// ============ WebSocket 慢客户端待发缓冲（仅在连接不可写时启用） ============
+	// wsId -> 待发缓冲（连接可写时直接 writeAndFlush 走快速路径，不经过队列；
+	// 写缓冲超过高水位不可写时才进入该有界队列，满则丢弃最旧消息，待恢复可写后由 EventLoop 续发）
+	private final ConcurrentHashMap<String, PendingSends> wsPendingSends = new ConcurrentHashMap<>();
+
+	/**
+	 * 单个 WebSocket 连接的慢客户端待发缓冲。
+	 * 队列元素是已编码的 ByteBuf（已用 retainedDuplicate 增加引用计数），丢弃/清理时必须 release。
+	 * draining 表示该连接的队列已有 EventLoop 任务在消费，避免重复调度。
+	 */
+	private static final class PendingSends {
+		final ArrayDeque<ByteBuf> queue = new ArrayDeque<>();
+		boolean draining;
+	}
 
 	// ============ 房间管理 ============
 	private final ConcurrentHashMap<Integer, Room> roomMap = new ConcurrentHashMap<>();
@@ -264,19 +276,14 @@ public class ConnectManager {
 					ch.writeAndFlush("[系统]: 管理员解散了[" + room.getName() + "]\n");
 				}
 			}
-			// Netty WebSocket 推送：异步 + 线程池
+			// Netty WebSocket 推送：异步 + 线程池（整条文本只编码一次，多成员共享）
 			final String roomName = room.getName();
 			submitBroadcast(() -> {
 				Map<String, Object> msg = JsonUtil.newMap();
 				msg.put("type", "system");
 				msg.put("payload", "管理员解散了[" + roomName + "]");
 				String wsText = JsonUtil.toJson(msg);
-				for (String idStr : userIds) {
-					Channel wsCh = wsChannelMap.get(idStr);
-					if (wsCh != null && wsCh.isActive()) {
-						wsCh.writeAndFlush(new TextWebSocketFrame(wsText));
-					}
-				}
+				broadcastEncodedText(userIds, wsText, null);
 			});
 		}
 		if (userIds != null) {
@@ -402,9 +409,8 @@ public class ConnectManager {
 		if (logPublisher != null && userName != null) {
 			logPublisher.publish("logout", userName, null, userName + " 登出系统");
 		}
-		// 清理该 Channel 的消息队列与写标志
-		wsMessageQueues.remove(wsId);
-		wsWritingFlags.remove(wsId);
+		// 清理该 Channel 的慢客户端待发缓冲（释放未发出的 ByteBuf）
+		clearPendingSends(wsId);
 	}
 
 	/** 查找指定 WebSocket Channel 对应的 wsId（供 handler 内部回查，O(1) 反向映射） */
@@ -413,84 +419,161 @@ public class ConnectManager {
 		return channelToWsId.get(ch);
 	}
 
-	// ==================== 统一的 WebSocket 消息推送（保证每个 Channel 串行发送） ====================
+	// ==================== 统一的 WebSocket 消息推送 ====================
+	//
+	// 发送模型：
+	//   1. 广播入口把整条文本只做一次 UTF-8 编码（encodeWsText），各连接通过 retainedDuplicate
+	//      共享同一块底层内存写出，避免 N 个接收者重复编码 N 次；
+	//   2. 连接可写（isWritable()==true）时走快速路径直接 writeAndFlush，同一 Channel 的写
+	//      由 Netty EventLoop 串行化，天然保证顺序，无需额外的应用层写线程；
+	//   3. 连接不可写（写缓冲达到高水位，多为慢客户端）时，消息进入该连接的有界待发队列，
+	//      满则丢弃最旧消息（丢旧保新）；待 channelWritabilityChanged 恢复可写后再续发。
+
+	/** 把 WebSocket 文本编码为 UTF-8 ByteBuf（精确分配，一次性编码供多连接共享） */
+	private static ByteBuf encodeWsText(String text) {
+		ByteBuf buf = ByteBufAllocator.DEFAULT.buffer(ByteBufUtil.utf8Bytes(text));
+		ByteBufUtil.writeUtf8(buf, text);
+		return buf;
+	}
 
 	/**
-	 * 统一发送 WebSocket 消息入口。
-	 * 核心保证：每个 Channel 的消息永远串行发送，不会并发写入。
-	 * 原理：
-	 *   1. 每个 wsId 有独立的消息队列 wsMessageQueues
-	 *   2. 用 wsWritingFlags 的 CAS 控制「该 Channel 是否已经有写线程在消费队列」
-	 *   3. 只有当没有写线程在工作时，才启动一个新的写线程到 broadcastExecutor
+	 * 向单个连接发送已编码负载。
+	 * payload 的所有权仍归调用方：可写时写出 retainedDuplicate()，不可写时入队 retainedDuplicate()，
+	 * 方法内部不消耗 payload 本身。
 	 */
-	public void sendToWs(String wsId, String text) {
-		if (wsId == null || text == null) return;
-		Channel channel = wsChannelMap.get(wsId);
-		if (channel == null || !channel.isActive()) return;
-
-		// 1. 获取/创建该 Channel 的消息队列（有界，防止慢客户端场景内存无限增长）
-		LinkedBlockingQueue<String> queue = wsMessageQueues.computeIfAbsent(
-			wsId, k -> new LinkedBlockingQueue<>(WS_QUEUE_CAPACITY)
-		);
-		// 2. 获取/创建该 Channel 的写标志
-		AtomicBoolean writing = wsWritingFlags.computeIfAbsent(
-			wsId, k -> new AtomicBoolean(false)
-		);
-
-		// 3. 把消息放入队列。队列已满（客户端积压过多）时丢弃最旧的一条，
-		//    丢弃而不是阻塞：实时聊天场景下最新消息比历史积压更有价值，也不会反压业务线程。
-		if (!queue.offer(text)) {
-			queue.poll();
-			queue.offer(text);
+	private void sendEncodedToChannel(String wsId, Channel ch, ByteBuf payload) {
+		if (wsId == null || ch == null || payload == null) return;
+		if (!ch.isActive()) return;
+		if (ch.isWritable()) {
+			// 快速路径：EventLoop 串行写，保证同一连接帧顺序；写出完成后 Netty 释放该副本
+			ch.writeAndFlush(new TextWebSocketFrame(payload.retainedDuplicate()));
+			return;
 		}
+		// 慢路径：累计待写字节超过高水位，进入每连接有界队列（丢旧保新），由 EventLoop 恢复可写后续发
+		PendingSends pending = wsPendingSends.computeIfAbsent(wsId, k -> new PendingSends());
+		boolean schedule = false;
+		synchronized (pending) {
+			// 连接可能在入队前已被清理（登出/断开），此时直接丢弃本条
+			if (wsPendingSends.get(wsId) != pending) return;
+			while (pending.queue.size() >= WS_QUEUE_CAPACITY) {
+				ByteBuf oldest = pending.queue.pollFirst();
+				if (oldest != null) oldest.release();
+			}
+			pending.queue.addLast(payload.retainedDuplicate());
+			if (!pending.draining) {
+				pending.draining = true;
+				schedule = true;
+			}
+		}
+		if (schedule) {
+			schedulePendingDrain(wsId, ch, pending);
+		}
+	}
 
-		// 4. CAS 检查：如果当前没有写线程，就启动一个新的写线程消费队列
-		if (writing.compareAndSet(false, true)) {
-			if (!submitBroadcast(() -> drainWsQueue(channel, queue, writing))) {
-				// 线程池已关停，释放写标志，避免后续消息永久卡在队列里
-				writing.set(false);
+	/** 调度一次 EventLoop 内的队列消费任务；EventLoop 已关停时只回退标志 */
+	private void schedulePendingDrain(String wsId, Channel ch, PendingSends pending) {
+		try {
+			ch.eventLoop().execute(() -> drainPendingSends(wsId, ch, pending));
+		} catch (RejectedExecutionException e) {
+			synchronized (pending) {
+				pending.draining = false;
 			}
 		}
 	}
 
-	/**
-	 * 写线程：循环从队列取消息，通过 writeAndFlush(TextWebSocketFrame) 发送。
-	 * 单线程内调用 writeAndFlush 串行写入，保证无并发冲突。
-	 */
-	private void drainWsQueue(Channel channel,
-									 LinkedBlockingQueue<String> queue, AtomicBoolean writing) {
+	/** 在 Channel 的 EventLoop 线程内把待发队列中的消息依次写出，直到队列为空或再次不可写 */
+	private void drainPendingSends(String wsId, Channel ch, PendingSends pending) {
 		try {
 			while (true) {
-				String msg = queue.poll();
-				if (msg == null) {
-					// 队列已空，释放写标志
-					writing.set(false);
-					// 二次检查：如果在释放后又有新消息入队，需要重新启动写线程
-					if (!queue.isEmpty() && writing.compareAndSet(false, true)) {
-						continue;
+				ByteBuf next;
+				synchronized (pending) {
+					if (wsPendingSends.get(wsId) != pending || !ch.isActive()) {
+						pending.draining = false;
+						return;
 					}
-					return;
+					if (!ch.isWritable() || pending.queue.isEmpty()) {
+						pending.draining = false;
+						return;
+					}
+					next = pending.queue.pollFirst();
 				}
-				// 再次确认连接仍然活跃（调用者在处理期间可能断开）
-				if (channel == null || !channel.isActive()) {
-					// 连接已关闭，清理队列并返回
-					queue.clear();
-					writing.set(false);
-					return;
-				}
-				try {
-					// 异步写入：不阻塞广播线程池；同一 Channel 的写顺序由队列 + 单消费线程保证
-					channel.writeAndFlush(new TextWebSocketFrame(msg));
-				} catch (Exception ignored) {
-					// 发送失败通常意味着连接已断开，退出循环
-					queue.clear();
-					writing.set(false);
-					return;
-				}
+				if (next == null) continue;
+				// 所有权转移给 frame，写出完成后由 Netty 释放
+				ch.writeAndFlush(new TextWebSocketFrame(next));
 			}
 		} catch (Exception e) {
-			// 兜底：任何意外都释放写标志，避免永久死锁
-			writing.set(false);
+			// 兜底：任何意外都复位 draining 标志，避免队列永久卡死
+			synchronized (pending) {
+				pending.draining = false;
+			}
+		}
+	}
+
+	/** Channel 恢复可写时由 handler 回调，唤醒挂起的待发队列 */
+	public void onWsChannelWritable(Channel ch) {
+		if (ch == null || !ch.isActive() || !ch.isWritable()) return;
+		String wsId = channelToWsId.get(ch);
+		if (wsId == null) return;
+		PendingSends pending = wsPendingSends.get(wsId);
+		if (pending == null) return;
+		synchronized (pending) {
+			if (wsPendingSends.get(wsId) != pending || pending.queue.isEmpty() || pending.draining) return;
+			pending.draining = true;
+		}
+		schedulePendingDrain(wsId, ch, pending);
+	}
+
+	/** 清理某连接的待发缓冲（断开/登出/被踢时调用），释放队列中未发出的 ByteBuf */
+	private void clearPendingSends(String wsId) {
+		PendingSends pending = wsPendingSends.get(wsId);
+		if (pending == null) return;
+		synchronized (pending) {
+			wsPendingSends.remove(wsId, pending);
+			ByteBuf buf;
+			while ((buf = pending.queue.pollFirst()) != null) {
+				buf.release();
+			}
+			pending.draining = false;
+		}
+	}
+
+	/**
+	 * 广播预编码文本给指定 wsId 集合：整条文本只编码一次，多个连接共享同一块底层内存。
+	 * 不是 WebSocket 成员（TCP）或不活跃的连接自动跳过；excludeId 不为空时跳过该成员。
+	 */
+	private void broadcastEncodedText(Collection<String> wsIds, String text, String excludeId) {
+		if (wsIds == null || wsIds.isEmpty() || text == null) return;
+		ByteBuf payload = null;
+		try {
+			for (String idStr : wsIds) {
+				if (idStr == null) continue;
+				if (excludeId != null && excludeId.equals(idStr)) continue;
+				Channel wsCh = wsChannelMap.get(idStr);
+				if (wsCh == null || !wsCh.isActive()) continue;
+				if (payload == null) payload = encodeWsText(text);
+				sendEncodedToChannel(idStr, wsCh, payload);
+			}
+		} finally {
+			if (payload != null) payload.release();
+		}
+	}
+
+	/** 向所有在线 WebSocket 连接广播一条文本（整条只编码一次） */
+	public void broadcastToAllWs(String text) {
+		if (wsChannelMap.isEmpty() || text == null) return;
+		broadcastEncodedText(wsChannelMap.keySet(), text, null);
+	}
+
+	/** 统一发送 WebSocket 消息入口（单连接发送；广播场景走 broadcastEncodedText 复用一次编码） */
+	public void sendToWs(String wsId, String text) {
+		if (wsId == null || text == null) return;
+		Channel channel = wsChannelMap.get(wsId);
+		if (channel == null || !channel.isActive()) return;
+		ByteBuf payload = encodeWsText(text);
+		try {
+			sendEncodedToChannel(wsId, channel, payload);
+		} finally {
+			payload.release();
 		}
 	}
 
@@ -621,28 +704,34 @@ public class ConnectManager {
 	/**
 	 * 向房间内所有成员推送一条消息（TCP 与 WebSocket 双通道）：
 	 * - TCP 成员：直接写出 tcpText
-	 * - WebSocket 成员：写出 wsText（统一走 sendToWs，保证每个 Channel 串行发送）
+	 * - WebSocket 成员：wsText 整条只编码一次，多成员共享同一 ByteBuf
 	 * excludeId 为需要跳过的成员 id（wsId 或 TCP channelId），传 null 表示不跳过。
 	 */
 	private void dispatchToRoomMembers(Room room, String tcpText, String wsText, String excludeId) {
 		if (room == null) return;
 		Set<String> memberIds = room.getUserChannelIdSet();
 		if (memberIds == null) return;
-		for (String idStr : memberIds) {
-			if (StringUtils.equals(excludeId, idStr)) continue;
-			Channel channel = channelStringToChannel.get(idStr);
-			if (channel != null) {
-				// TCP 成员
-				if (channel.isActive()) {
-					channel.writeAndFlush(tcpText);
+		ByteBuf wsPayload = null;
+		try {
+			for (String idStr : memberIds) {
+				if (StringUtils.equals(excludeId, idStr)) continue;
+				Channel channel = channelStringToChannel.get(idStr);
+				if (channel != null) {
+					// TCP 成员
+					if (channel.isActive()) {
+						channel.writeAndFlush(tcpText);
+					}
+					continue;
 				}
-				continue;
+				// WebSocket 成员：整条消息只编码一次，多成员共享
+				Channel wsChannel = wsChannelMap.get(idStr);
+				if (wsChannel != null && wsChannel.isActive()) {
+					if (wsPayload == null) wsPayload = encodeWsText(wsText);
+					sendEncodedToChannel(idStr, wsChannel, wsPayload);
+				}
 			}
-			// WebSocket 成员：走统一入口，保证每个 Channel 串行发送
-			Channel wsChannel = wsChannelMap.get(idStr);
-			if (wsChannel != null && wsChannel.isActive()) {
-				sendToWs(idStr, wsText);
-			}
+		} finally {
+			if (wsPayload != null) wsPayload.release();
 		}
 	}
 
@@ -669,7 +758,8 @@ public class ConnectManager {
 
 	/**
 	 * WebRTC 信令转发：将 forwardText 发送到房间内其他成员。
-	 * 若 targetUserId 不为空，则只发送到目标用户（点对点）；否则发送到房间内除 sourceWsId 外的所有人。
+	 * 若 targetUserId 不为空，则只发送到目标用户（点对点）；否则发送到房间内除 sourceWsId 外的所有人
+	 * （房间广播时整条只编码一次）。
 	 */
 	public void publishRoomWebRtcWs(Integer roomId, String sourceWsId, String targetUserId, String forwardText) {
 		if (roomId == null || forwardText == null) return;
@@ -678,13 +768,15 @@ public class ConnectManager {
 		if (sourceWsId == null) return;
 
 		boolean hasTarget = targetUserId != null && !targetUserId.trim().isEmpty();
-
-		for (String idStr : room.getUserChannelIdSet()) {
-			if (!wsChannelMap.containsKey(idStr)) continue;
-			if (StringUtils.equals(idStr, sourceWsId)) continue;
-			if (hasTarget && !StringUtils.equals(idStr, targetUserId)) continue;
-			sendToWs(idStr, forwardText);
+		if (hasTarget) {
+			// 点对点转发：仅发给目标用户
+			if (!StringUtils.equals(sourceWsId, targetUserId)) {
+				sendToWs(targetUserId, forwardText);
+			}
+			return;
 		}
+		// 房间内广播：除发送者外的所有 WebSocket 成员共享一次编码
+		broadcastEncodedText(room.getUserChannelIdSet(), forwardText, sourceWsId);
 	}
 
 	// ==================== 房间内用户广播（roomUsers / userJoined / userLeft） ====================
@@ -711,10 +803,7 @@ public class ConnectManager {
 
 	private void doBroadcastAllRoomUsers() {
 		if (wsChannelMap.isEmpty()) return;
-		String text = buildAllRoomUsersJson();
-		for (String wsId : wsChannelMap.keySet()) {
-			sendToWs(wsId, text);
-		}
+		broadcastEncodedText(wsChannelMap.keySet(), buildAllRoomUsersJson(), null);
 	}
 
 	/** 构建房间的公共字段（id/name/hasPassword/userNum），供 roomList 与 roomUsers 复用 */
@@ -765,10 +854,7 @@ public class ConnectManager {
 		msg.put("roomId", roomId);
 		msg.put("userId", userId);
 		msg.put("userName", userName);
-		String text = JsonUtil.toJson(msg);
-		for (String wsId : wsChannelMap.keySet()) {
-			sendToWs(wsId, text);
-		}
+		broadcastEncodedText(wsChannelMap.keySet(), JsonUtil.toJson(msg), null);
 	}
 
 	/** 向所有已登录 WebSocket 客户端广播：某用户离开了某房间 */
@@ -779,10 +865,7 @@ public class ConnectManager {
 		msg.put("roomId", roomId);
 		msg.put("userId", userId);
 		msg.put("userName", userName);
-		String text = JsonUtil.toJson(msg);
-		for (String wsId : wsChannelMap.keySet()) {
-			sendToWs(wsId, text);
-		}
+		broadcastEncodedText(wsChannelMap.keySet(), JsonUtil.toJson(msg), null);
 	}
 
 	/** 直接向指定 WebSocket 客户端发送 JSON 文本（用于登录响应、私聊等特定场景） */
@@ -865,7 +948,7 @@ public class ConnectManager {
 				msg.put("type", "system");
 				msg.put("payload", "管理员已将你踢下线");
 				msg.put("kicked", true);
-				// 直接写出而不是进消息队列：保证通知先于关闭帧发出，不会被 close 吞掉
+				// 直接写出而不是进入慢客户端待发队列：保证通知先于关闭帧发出，不会被 close 吞掉
 				ch.writeAndFlush(new TextWebSocketFrame(JsonUtil.toJson(msg)));
 				ch.writeAndFlush(new CloseWebSocketFrame(4001, "kicked by admin"))
 					.addListener(ChannelFutureListener.CLOSE);
@@ -901,11 +984,8 @@ public class ConnectManager {
 
 	private void doBroadcastRoomList() {
 		if (wsChannelMap.isEmpty()) return;
-		String text = buildRoomListJson();
-		// 通过统一入口发送，保证每个 Channel 与 roomUsers/聊天消息串行写入，避免帧顺序错乱
-		for (String wsId : wsChannelMap.keySet()) {
-			sendToWs(wsId, text);
-		}
+		// 整条文本只编码一次，所有连接共享；同一连接的帧顺序由 EventLoop 串行写保证
+		broadcastEncodedText(wsChannelMap.keySet(), buildRoomListJson(), null);
 	}
 
 	private String buildRoomListJson() {

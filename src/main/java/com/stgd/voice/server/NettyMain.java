@@ -20,7 +20,9 @@ import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.DatagramChannel;
 import io.netty.channel.socket.SocketChannel;
@@ -137,6 +139,10 @@ public class NettyMain {
 				ServerBootstrap wsBootstrap = new ServerBootstrap();
 				wsBootstrap.group(bossGroup, wsGroup)
 						.channel(NioServerSocketChannel.class)
+						// 写缓冲水位（低 32KB / 高 64KB）：待写字节超过高水位时 channel.isWritable() 变为 false，
+						// ConnectManager 据此把慢客户端的后续消息转入有界待发队列（丢旧保新），防止写缓冲无限增长
+						.childOption(ChannelOption.WRITE_BUFFER_WATER_MARK,
+								new WriteBufferWaterMark(32 * 1024, 64 * 1024))
 						.childHandler(new ChannelInitializer<SocketChannel>() {
 						@Override
 					public void initChannel(SocketChannel ch) {
