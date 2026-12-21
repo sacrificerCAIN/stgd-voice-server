@@ -109,7 +109,12 @@ src/main/java/com/stgd/voice/
 ├── server/
 │   ├── NettyMain.java             # Netty TCP + UDP 服务器启动
 │   ├── component/
-│   │   ├── ConnectManager.java    # 全局连接/房间/用户管理（含 WebSocket）
+│   │   ├── ConnectManager.java      # 连接/用户/房间管理门面（跨组件流程编排）
+│   │   ├── TcpConnectionManager.java# TCP 连接/用户映射与文本发送
+│   │   ├── WsChannelManager.java    # WebSocket 通道映射、慢客户端待发队列与帧发送
+│   │   ├── WsSessionManager.java    # WebSocket 会话状态（昵称/所在房间/首次连接时间）
+│   │   ├── RoomManager.java         # 房间内存注册表与启动加载
+│   │   ├── MessageBroadcaster.java  # 广播线程池、房间消息/状态广播与快照构建
 │   │   └── PortCheckListener.java
 │   └── handler/
 │       ├── text/TextHandler.java  # TCP 文本消息处理

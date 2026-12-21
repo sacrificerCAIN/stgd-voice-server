@@ -140,7 +140,7 @@ public class NettyMain {
 				wsBootstrap.group(bossGroup, wsGroup)
 						.channel(NioServerSocketChannel.class)
 						// 写缓冲水位（低 32KB / 高 64KB）：待写字节超过高水位时 channel.isWritable() 变为 false，
-						// ConnectManager 据此把慢客户端的后续消息转入有界待发队列（丢旧保新），防止写缓冲无限增长
+						// WsChannelManager 据此把慢客户端的后续消息转入有界待发队列（丢旧保新），防止写缓冲无限增长
 						.childOption(ChannelOption.WRITE_BUFFER_WATER_MARK,
 								new WriteBufferWaterMark(32 * 1024, 64 * 1024))
 						.childHandler(new ChannelInitializer<SocketChannel>() {
