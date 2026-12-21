@@ -1,5 +1,6 @@
 package com.stgd.voice.server.component;
 
+import com.stgd.voice.config.ServerConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
@@ -29,15 +30,11 @@ import java.util.concurrent.RejectedExecutionException;
 @Component
 public class WsChannelManager {
 
-	/**
-	 * 每个 WebSocket 连接慢客户端待发队列的容量。
-	 * 仅当连接写缓冲超过高水位（isWritable()==false）时消息才进入该队列；
-	 * 队列满后丢弃最旧的消息，优先保证最新的房间状态/聊天消息送达。
-	 */
-	private static final int WS_QUEUE_CAPACITY = 256;
-
 	@Resource
 	private WsSessionManager wsSessionManager;
+
+	@Resource
+	private ServerConfig serverConfig;
 
 	/** 查找指定 WebSocket Channel 对应的 wsId（供 handler 内部回查，O(1) 反向索引） */
 	public String getWsIdByChannel(Channel ch) {
@@ -125,6 +122,8 @@ public class WsChannelManager {
 			return;
 		}
 		// 慢路径：累计待写字节超过高水位，进入该会话的有界队列（丢旧保新），由 EventLoop 恢复可写后续发
+		// 队列容量由 application.yml 的 server.ws.send-queue-capacity 配置
+		int queueCapacity = serverConfig.getWs().getSendQueueCapacity();
 		boolean schedule = false;
 		synchronized (session) {
 			// 会话可能在入队前已被注销（登出/断开），此时直接丢弃本条
@@ -134,7 +133,7 @@ public class WsChannelManager {
 				queue = new ArrayDeque<>();
 				session.pendingQueue = queue;
 			}
-			while (queue.size() >= WS_QUEUE_CAPACITY) {
+			while (queue.size() >= queueCapacity) {
 				ByteBuf oldest = queue.pollFirst();
 				if (oldest != null) oldest.release();
 			}

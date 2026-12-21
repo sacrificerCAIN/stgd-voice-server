@@ -1,40 +1,24 @@
-
 package com.stgd.voice.server;
 
 import com.stgd.voice.config.ServerConfig;
 import com.stgd.voice.server.component.ConnectManager;
 import com.stgd.voice.server.component.IpBlacklistManager;
 import com.stgd.voice.server.component.SystemLogSessionRegistry;
-import com.stgd.voice.server.handler.system.IdleEventHandler;
-import com.stgd.voice.server.handler.text.TextHandler;
-import com.stgd.voice.server.handler.voice.VoiceHandler;
-import com.stgd.voice.server.handler.ws.ChatWsHandler;
-import com.stgd.voice.server.handler.ws.ChatWsHandshaker;
-import com.stgd.voice.server.handler.ws.SystemLogAuthHandler;
-import com.stgd.voice.server.handler.ws.SystemLogWsHandler;
-import com.stgd.voice.server.handler.ws.WebSocketPathRouter;
+import com.stgd.voice.server.initializer.TcpChannelInitializer;
+import com.stgd.voice.server.initializer.UdpChannelInitializer;
+import com.stgd.voice.server.initializer.WebSocketChannelInitializer;
 import com.stgd.voice.service.publish.impl.strategy.factory.MessageStrategyFactory;
 import com.stgd.voice.ws.SystemLogEndpoint;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
-import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.nio.NioEventLoopGroup;
-import io.netty.channel.socket.DatagramChannel;
-import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
-import io.netty.handler.codec.http.HttpObjectAggregator;
-import io.netty.handler.codec.http.HttpServerCodec;
-import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
-import io.netty.handler.codec.string.StringDecoder;
-import io.netty.handler.codec.string.StringEncoder;
-import io.netty.handler.timeout.IdleStateHandler;
-import io.netty.util.CharsetUtil;
 import io.netty.util.concurrent.Future;
 import org.springframework.stereotype.Component;
 
@@ -45,6 +29,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Netty 服务器生命周期入口：只负责 EventLoopGroup/Bootstrap 创建、端口绑定、启动日志与优雅关停；
+ * 各协议的 pipeline 装配与业务实现分别封装在 {@code server.initializer} 下的 ChannelInitializer 中。
+ */
 @Component
 public class NettyMain {
 	@Resource
@@ -65,26 +53,12 @@ public class NettyMain {
 	/** Netty 线程池，关停时逐个 shutdownGracefully 并等待终止 */
 	private final List<EventLoopGroup> eventLoopGroups = new ArrayList<>();
 
-	/** 判断某个远程地址是否属于黑名单。返回 null 表示不拒绝，否则返回拒绝原因。 */
-	private String rejectIfBlacklisted(io.netty.channel.Channel ch) {
-		if (blacklistManager == null) return null;
-		if (blacklistManager.isBlack(ch)) {
-			String ip = IpBlacklistManager.getChannelIp(ch);
-			return "IP " + (ip == null ? "" : ip) + " 已被加入黑名单，连接已被拒绝";
-		}
-		return null;
-	}
-
-	private static int getIdleTimeoutSeconds(ServerConfig serverConfig) {
-		Integer v = serverConfig == null ? null : serverConfig.getIdleTimeoutSeconds();
-		return (v == null || v <= 0) ? 0 : v;
-	}
-	
 	public void start() {
-		EventLoopGroup bossGroup = new NioEventLoopGroup(1);
-		EventLoopGroup tcpGroup = new NioEventLoopGroup();
-		EventLoopGroup wsGroup = new NioEventLoopGroup();
-		EventLoopGroup udpGroup = new NioEventLoopGroup();
+		ServerConfig.Netty nettyConfig = serverConfig.getNetty();
+		EventLoopGroup bossGroup = new NioEventLoopGroup(nettyConfig.getBossThreads());
+		EventLoopGroup tcpGroup = new NioEventLoopGroup(nettyConfig.getWorkerThreads());
+		EventLoopGroup wsGroup = new NioEventLoopGroup(nettyConfig.getWorkerThreads());
+		EventLoopGroup udpGroup = new NioEventLoopGroup(nettyConfig.getWorkerThreads());
 
 		eventLoopGroups.add(bossGroup);
 		eventLoopGroups.add(tcpGroup);
@@ -98,30 +72,8 @@ public class NettyMain {
 			ServerBootstrap tcpBootstrap = new ServerBootstrap();
 			tcpBootstrap.group(bossGroup, tcpGroup)
 					.channel(NioServerSocketChannel.class)
-					.childHandler(new ChannelInitializer<SocketChannel>() {
-					@Override
-					public void initChannel(SocketChannel ch) {
-						// === 黑名单拦截 ===
-						String reason = rejectIfBlacklisted(ch);
-						if (reason != null) {
-							ch.writeAndFlush(io.netty.buffer.Unpooled.copiedBuffer(
-								(reason + "\n").getBytes(CharsetUtil.UTF_8))).addListener(
-									io.netty.channel.ChannelFutureListener.CLOSE);
-							return;
-						}
-						// 读空闲超时：在规定时间内没有收到客户端数据，则由 IdleStateHandler 派发 IdleStateEvent
-						int idleSecs = getIdleTimeoutSeconds(serverConfig);
-						if (idleSecs > 0) {
-							ch.pipeline().addLast("idleState", new IdleStateHandler(idleSecs, 0, 0, TimeUnit.SECONDS));
-							ch.pipeline().addLast("idleHandler", new IdleEventHandler("TCP"));
-						}
-						ch.pipeline().addLast(new StringDecoder(CharsetUtil.UTF_8));
-						ch.pipeline().addLast(new StringEncoder(CharsetUtil.UTF_8));
-						// 本类由 new 创建（不是 Spring Bean），黑名单必须通过构造器传入，
-						// 否则 TextHandler 内部的 @Autowired 字段永远为 null
-						ch.pipeline().addLast(new TextHandler(connectManager, messageStrategyFactory, blacklistManager));
-					}
-				});
+					.childHandler(new TcpChannelInitializer(serverConfig, connectManager,
+							messageStrategyFactory, blacklistManager));
 
 			ChannelFuture tcpFuture;
 			try {
@@ -133,63 +85,20 @@ public class NettyMain {
 				throw e;
 			}
 
-			// ============ WebSocket 服务器（Netty 实现，取代原来的 javax.websocket） ============
+			// ============ WebSocket 服务器 ============
 			Integer wsPort = serverConfig.getWsPort();
 			if (wsPort != null && wsPort > 0) {
 				ServerBootstrap wsBootstrap = new ServerBootstrap();
 				wsBootstrap.group(bossGroup, wsGroup)
 						.channel(NioServerSocketChannel.class)
-						// 写缓冲水位（低 32KB / 高 64KB）：待写字节超过高水位时 channel.isWritable() 变为 false，
+						// 写缓冲水位取自 application.yml：待写字节超过高水位时 channel.isWritable() 变为 false，
 						// WsChannelManager 据此把慢客户端的后续消息转入有界待发队列（丢旧保新），防止写缓冲无限增长
 						.childOption(ChannelOption.WRITE_BUFFER_WATER_MARK,
-								new WriteBufferWaterMark(32 * 1024, 64 * 1024))
-						.childHandler(new ChannelInitializer<SocketChannel>() {
-						@Override
-					public void initChannel(SocketChannel ch) {
-						// === 黑名单拦截：直接返回 403 Forbidden 并关闭连接
-						String reason = rejectIfBlacklisted(ch);
-						if (reason != null) {
-							// 响应体含中文：Content-Length 必须取 UTF-8 编码后的字节数，否则客户端会截断响应
-							byte[] body = reason.getBytes(CharsetUtil.UTF_8);
-							byte[] head = ("HTTP/1.1 403 Forbidden\r\n"
-								+ "Content-Type: text/plain; charset=UTF-8\r\n"
-								+ "Content-Length: " + body.length + "\r\n"
-								+ "Connection: close\r\n\r\n").getBytes(CharsetUtil.US_ASCII);
-							ch.writeAndFlush(io.netty.buffer.Unpooled.wrappedBuffer(head, body)).addListener(
-									io.netty.channel.ChannelFutureListener.CLOSE);
-							return;
-						}
-						// 读空闲超时：在规定时间内没有收到客户端数据，则由 IdleStateHandler 派发 IdleStateEvent
-						int idleSecs = getIdleTimeoutSeconds(serverConfig);
-						if (idleSecs > 0) {
-							ch.pipeline().addLast("idleState", new IdleStateHandler(idleSecs, 0, 0, TimeUnit.SECONDS));
-							ch.pipeline().addLast("idleHandler", new IdleEventHandler("WS"));
-						}
-						ch.pipeline().addLast(new HttpServerCodec());
-						ch.pipeline().addLast(new HttpObjectAggregator(65536));
-
-						// 根据第一次 HTTP 升级请求的 URI 路径，动态决定后续安装哪一套 WebSocket 子流程。
-						// - /ws/chat       -> ChatWsHandshaker + WebSocketServerProtocolHandler(/ws/chat) + ChatWsHandler
-						// - /ws/system-log -> WebSocketServerProtocolHandler(/ws/system-log) + SystemLogWsHandler
-						final ChatWsHandler chatHandler = new ChatWsHandler(connectManager);
-						if (blacklistManager != null) chatHandler.setBlacklistManager(blacklistManager);
-						final SystemLogWsHandler logHandler = new SystemLogWsHandler(systemLogEndpoint);
-
-						Runnable installChat = () -> {
-							ch.pipeline().addLast(new ChatWsHandshaker(chatHandler));
-							ch.pipeline().addLast(new WebSocketServerProtocolHandler("/ws/chat", true));
-							ch.pipeline().addLast(chatHandler);
-						};
-						Runnable installLog = () -> {
-							// 系统日志仅允许已登录用户订阅：在协议升级前校验握手 Cookie 中的 JSESSIONID
-							ch.pipeline().addLast(new SystemLogAuthHandler(systemLogSessionRegistry));
-							ch.pipeline().addLast(new WebSocketServerProtocolHandler("/ws/system-log", true));
-							ch.pipeline().addLast(logHandler);
-						};
-
-						ch.pipeline().addLast(new WebSocketPathRouter(chatHandler, logHandler, installChat, installLog));
-						}
-					});
+								new WriteBufferWaterMark(
+										nettyConfig.getWsWriteBufferLowWaterMark(),
+										nettyConfig.getWsWriteBufferHighWaterMark()))
+						.childHandler(new WebSocketChannelInitializer(serverConfig, connectManager,
+								blacklistManager, systemLogEndpoint, systemLogSessionRegistry));
 				try {
 					serverChannels.add(wsBootstrap.bind(wsPort).sync().channel());
 					System.out.println("WebSocket服务启动成功，端口：" + wsPort + "（路径 /ws/chat、/ws/system-log）");
@@ -205,12 +114,7 @@ public class NettyMain {
 			Bootstrap udpBootstrap = new Bootstrap();
 			udpBootstrap.group(udpGroup)
 				.channel(NioDatagramChannel.class)
-				.handler(new ChannelInitializer<DatagramChannel>() {
-					@Override
-					public void initChannel(DatagramChannel ch) {
-						ch.pipeline().addLast(new VoiceHandler());
-					}
-				});
+				.handler(new UdpChannelInitializer());
 
 			ChannelFuture udpFuture;
 			try {
@@ -224,17 +128,15 @@ public class NettyMain {
 
 			if (blacklistManager != null) blacklistManager.init();
 			System.out.println("项目启动成功");
-			String host = (serverConfig.getHost() != null && !serverConfig.getHost().trim().isEmpty())
-					? serverConfig.getHost().trim()
-					: "localhost";
+			String host = serverConfig.getHost();
 			System.out.println("控制台 http://" + host + ":" + serverConfig.getPort());
 			System.out.println("聊天室 http://" + host + ":" + serverConfig.getPort() + "/chat.html");
 
 			// 等待主 TCP 服务器关闭
-            tcpFuture.channel().closeFuture().sync();
-            normalShutdown = true;
+			tcpFuture.channel().closeFuture().sync();
+			normalShutdown = true;
 
-        } catch (InterruptedException e) {
+		} catch (InterruptedException e) {
 			System.err.println("服务被中断：" + e.getMessage());
 			Thread.currentThread().interrupt();
 			normalShutdown = true;
@@ -257,9 +159,10 @@ public class NettyMain {
 	 */
 	@PreDestroy
 	public synchronized void destroy() {
+		int timeoutSeconds = serverConfig.getNetty().getShutdownTimeoutSeconds();
 		for (Channel serverChannel : serverChannels) {
 			if (serverChannel != null && serverChannel.isOpen()) {
-				serverChannel.close().awaitUninterruptibly(3, TimeUnit.SECONDS);
+				serverChannel.close().awaitUninterruptibly(timeoutSeconds, TimeUnit.SECONDS);
 			}
 		}
 		serverChannels.clear();
@@ -268,18 +171,20 @@ public class NettyMain {
 		}
 		List<Future<?>> futures = new ArrayList<>();
 		for (EventLoopGroup group : eventLoopGroups) {
-			futures.add(group.shutdownGracefully(0, 5, TimeUnit.SECONDS));
+			futures.add(group.shutdownGracefully(0, timeoutSeconds, TimeUnit.SECONDS));
 		}
 		eventLoopGroups.clear();
 		for (Future<?> future : futures) {
-			future.awaitUninterruptibly(6, TimeUnit.SECONDS);
+			future.awaitUninterruptibly(timeoutSeconds, TimeUnit.SECONDS);
 		}
 	}
 
-	private static void handleBindException(Exception e, String serviceName, Integer port) throws Exception {
+	private void handleBindException(Exception e, String serviceName, Integer port) throws Exception {
 		if (e.getCause() instanceof BindException) {
-			System.err.println(serviceName + "端口绑定失败：" + port + "，可能已被占用或没有权限，程序会在5秒后关闭");
-			Thread.sleep(5000);
+			long delayMs = serverConfig.getNetty().getBindFailExitDelayMs();
+			System.err.println(serviceName + "端口绑定失败：" + port
+					+ "，可能已被占用或没有权限，程序会在" + (delayMs / 1000) + "秒后关闭");
+			Thread.sleep(delayMs);
 			System.exit(1);
 		}
 		throw e;

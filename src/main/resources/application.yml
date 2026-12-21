@@ -6,6 +6,28 @@ server:
   ws-port: 8003
   udp-port: 6324
   idle-timeout-seconds: 180  # TCP/WebSocket 读空闲超时（秒），超过未收到数据则关闭连接，0 或负为不启用
+  route-probe-host: 8.8.8.8  # 获取本机默认路由出口 IP 的探测目标（UDP connect 仅设置路由，不真正发包）
+  route-probe-port: 53
+  # ============ Netty 网络层配置 ============
+  netty:
+    boss-threads: 1
+    worker-threads: 0  # 0 表示由 Netty 按 CPU 核数自动决定（2 * CPU）
+    ws-write-buffer-low-water-mark: 32768  # WebSocket 写缓冲低水位（字节）
+    ws-write-buffer-high-water-mark: 65536  # WebSocket 写缓冲高水位（字节）
+    http-max-content-length: 65536  # HTTP 聚合请求体最大长度（字节）
+    shutdown-timeout-seconds: 5  # 服务关停时各阶段等待超时（秒）
+    bind-fail-exit-delay-ms: 5000  # 端口绑定失败后延迟退出时间（毫秒）
+  # ============ WebSocket 会话/发送配置 ============
+  ws:
+    send-queue-capacity: 256  # 每个连接慢客户端待发队列容量（满后丢旧保新）
+    kick-close-code: 4001  # 管理员踢下线关闭码（需与前端 chat.html 判断的 4001 保持一致）
+    kick-close-reason: kicked by admin  # 管理员踢下线关闭原因
+  # ============ 广播线程池与状态广播合并配置 ============
+  broadcast:
+    thread-pool-size: 4  # 广播专用线程池大小
+    queue-capacity: 10000  # 广播线程池有界队列容量
+    merge-window-ms: 150  # 房间状态广播合并窗口（毫秒）
+    shutdown-timeout-seconds: 5  # 广播线程池优雅关停等待超时（秒）
   servlet:
     session:
       timeout: 259200

@@ -1,5 +1,6 @@
 package com.stgd.voice.server.component;
 
+import com.stgd.voice.config.ServerConfig;
 import com.stgd.voice.model.entity.Room;
 import com.stgd.voice.model.entity.User;
 import com.stgd.voice.util.JsonUtil;
@@ -50,6 +51,9 @@ public class ConnectManager {
 
 	@Resource
 	private SystemLogPublisher logPublisher;
+
+	@Resource
+	private ServerConfig serverConfig;
 
 	/** 关闭所有已建立的连接（容器关停时由 NettyMain 调用） */
 	public void closeAllConnections() {
@@ -404,7 +408,9 @@ public class ConnectManager {
 				msg.put("kicked", true);
 				// 直接写出而不是进入慢客户端待发队列：保证通知先于关闭帧发出，不会被 close 吞掉
 				ch.writeAndFlush(new TextWebSocketFrame(JsonUtil.toJson(msg)));
-				ch.writeAndFlush(new CloseWebSocketFrame(4001, "kicked by admin"))
+				ServerConfig.Ws wsConfig = serverConfig.getWs();
+				ch.writeAndFlush(new CloseWebSocketFrame(
+						wsConfig.getKickCloseCode(), wsConfig.getKickCloseReason()))
 					.addListener(ChannelFutureListener.CLOSE);
 			}
 		} catch (Exception ignore) {}

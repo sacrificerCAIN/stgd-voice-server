@@ -22,8 +22,10 @@ public class PortCheckListener implements ApplicationListener<ApplicationFailedE
 		Throwable ex = event.getException();
 		while (ex != null) {
 			if (ex instanceof BindException) {
-				System.out.println("端口" + serverConfig.getPort() + "已被占用，程序会在5秒后关闭");
-				Thread.sleep(5000);
+				long delayMs = serverConfig.getNetty().getBindFailExitDelayMs();
+				System.out.println("端口" + serverConfig.getPort()
+						+ "已被占用，程序会在" + (delayMs / 1000) + "秒后关闭");
+				Thread.sleep(delayMs);
 				System.exit(1);
 				break;
 			}

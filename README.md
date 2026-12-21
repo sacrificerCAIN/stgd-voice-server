@@ -69,7 +69,26 @@ java -jar target/StgdVoice-0.0.1-SNAPSHOT.jar
 server:
   port: 8080          # HTTP / WebSocket 端口
   tcp-port: 6324      # TCP 文本消息端口
+  ws-port: 8003       # WebSocket 端口
   udp-port: 6324      # UDP 语音端口
+  idle-timeout-seconds: 180   # TCP/WebSocket 读空闲超时（秒，0 或负数不启用）
+  netty:
+    boss-threads: 1
+    worker-threads: 0            # 0 表示由 Netty 按 CPU 核数自动决定
+    ws-write-buffer-low-water-mark: 32768
+    ws-write-buffer-high-water-mark: 65536
+    http-max-content-length: 65536
+    shutdown-timeout-seconds: 5
+    bind-fail-exit-delay-ms: 5000
+  ws:
+    send-queue-capacity: 256     # 慢客户端待发队列容量（满后丢旧保新）
+    kick-close-code: 4001        # 管理员踢下线关闭码（需与前端 chat.html 保持一致）
+    kick-close-reason: kicked by admin
+  broadcast:
+    thread-pool-size: 4
+    queue-capacity: 10000
+    merge-window-ms: 150         # roomList/roomUsers 状态广播合并窗口（毫秒）
+    shutdown-timeout-seconds: 5
   servlet:
     session:
       timeout: 259200 # 会话有效期（秒，=3 天）
@@ -107,7 +126,11 @@ src/main/java/com/stgd/voice/
 │   ├── RoomMapper.java
 │   └── AdminUserMapper.java
 ├── server/
-│   ├── NettyMain.java             # Netty TCP + UDP 服务器启动
+│   ├── NettyMain.java             # Netty 服务器生命周期（端口绑定、启动与优雅关停）
+│   ├── initializer/
+│   │   ├── TcpChannelInitializer.java       # TCP pipeline 装配
+│   │   ├── WebSocketChannelInitializer.java # WebSocket pipeline 装配
+│   │   └── UdpChannelInitializer.java       # UDP pipeline 装配
 │   ├── component/
 │   │   ├── ConnectManager.java      # 连接/用户/房间管理门面（跨组件流程编排）
 │   │   ├── TcpConnectionManager.java# TCP 连接/用户映射与文本发送

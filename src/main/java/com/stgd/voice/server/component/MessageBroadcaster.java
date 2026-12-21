@@ -1,11 +1,13 @@
 package com.stgd.voice.server.component;
 
 import com.baomidou.mybatisplus.core.toolkit.StringUtils;
+import com.stgd.voice.config.ServerConfig;
 import com.stgd.voice.model.entity.Room;
 import com.stgd.voice.util.JsonUtil;
 import io.netty.channel.Channel;
 import org.springframework.stereotype.Component;
 
+import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import javax.annotation.Resource;
 import java.util.ArrayList;
@@ -26,7 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 房间消息与房间状态广播中心：
- *   - 专用广播线程池 + 合并窗口调度器（roomList / roomUsers 150ms 合并）；
+ *   - 专用广播线程池 + 合并窗口调度器（roomList / roomUsers 合并窗口见 server.broadcast.merge-window-ms）；
  *   - 房间聊天消息、系统提示、WebRTC 信令的双协议（TCP + WebSocket）推送；
  *   - 房间列表 / 房间-用户树的快照构建与广播（全量仅用于低频路径，单连接快照用于握手与主动查询）。
  * 底层连接注册与 WS 编码/慢客户端队列分别由 TcpConnectionManager、WsChannelManager 负责。
@@ -35,55 +37,61 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class MessageBroadcaster {
 
 	/**
-	 * 专用线程池：负责所有房间消息/广播的异步推送。
+	 * 专用线程池：负责所有房间消息/广播的异步推送，参数由 application.yml 的 server.broadcast.* 配置。
 	 * 不阻塞业务线程，避免一条消息推送给 N 个用户时整个系统卡住。
 	 * <p>
 	 * 关键配置：
-	 *   - 有界队列：最大 10000 个待推送任务，超过后触发拒绝策略（防止 OOM）
+	 *   - 有界队列：server.broadcast.queue-capacity 个待推送任务，超过后触发拒绝策略（防止 OOM）
 	 *   - CallerRunsPolicy：队列满时由提交线程自己执行（自然反压，不丢消息）
-	 *   - 固定核心线程数：Math.max(2, CPU/2)，IO 密集型不需要太多线程
+	 *   - 固定核心线程数：server.broadcast.thread-pool-size
 	 */
-	private static final int BROADCAST_THREAD_POOL_SIZE = Math.max(2, Runtime.getRuntime().availableProcessors() / 2);
-	private static final int BROADCAST_QUEUE_CAPACITY = 10000;
+	@Resource
+	private ServerConfig serverConfig;
 
 	/**
 	 * 实例级广播线程池：随 MessageBroadcaster 单例创建，不再作为 static 全局状态。
 	 */
-	private final ExecutorService broadcastExecutor = new ThreadPoolExecutor(
-			BROADCAST_THREAD_POOL_SIZE,
-			BROADCAST_THREAD_POOL_SIZE,
-			0L, TimeUnit.MILLISECONDS,
-			new LinkedBlockingQueue<>(BROADCAST_QUEUE_CAPACITY),
-			new ThreadFactory() {
-				private final AtomicInteger counter = new AtomicInteger(0);
-				@Override
-				public Thread newThread(Runnable r) {
-					Thread t = new Thread(r, "broadcast-" + counter.incrementAndGet());
-					t.setDaemon(true);
-					return t;
-				}
-			},
-			new ThreadPoolExecutor.CallerRunsPolicy()
-	);
+	private ExecutorService broadcastExecutor;
 
-	/** 优雅关停时等待在途推送完成的超时时间（秒） */
-	private static final long SHUTDOWN_TIMEOUT_SECONDS = 5L;
+	private ScheduledExecutorService broadcastScheduler;
 
 	/** 房间状态广播合并窗口（毫秒）：窗口内多次触发只推送一次 */
-	private static final long BROADCAST_MERGE_WINDOW_MS = 150L;
-
-	private final ScheduledExecutorService broadcastScheduler =
-		Executors.newSingleThreadScheduledExecutor(r -> {
-			Thread t = new Thread(r, "broadcast-scheduler");
-			t.setDaemon(true);
-			return t;
-		});
+	private long broadcastMergeWindowMs;
 
 	private final AtomicBoolean roomListPending = new AtomicBoolean(false);
 	private final AtomicBoolean roomUsersPending = new AtomicBoolean(false);
 
 	@Resource
 	private RoomManager roomManager;
+
+	/** 根据配置初始化广播线程池与合并窗口调度器 */
+	@PostConstruct
+	public void init() {
+		ServerConfig.Broadcast config = serverConfig.getBroadcast();
+		int poolSize = config.getThreadPoolSize();
+		broadcastMergeWindowMs = config.getMergeWindowMs();
+		broadcastExecutor = new ThreadPoolExecutor(
+				poolSize,
+				poolSize,
+				0L, TimeUnit.MILLISECONDS,
+				new LinkedBlockingQueue<>(config.getQueueCapacity()),
+				new ThreadFactory() {
+					private final AtomicInteger counter = new AtomicInteger(0);
+					@Override
+					public Thread newThread(Runnable r) {
+						Thread t = new Thread(r, "broadcast-" + counter.incrementAndGet());
+						t.setDaemon(true);
+						return t;
+					}
+				},
+				new ThreadPoolExecutor.CallerRunsPolicy()
+		);
+		broadcastScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+			Thread t = new Thread(r, "broadcast-scheduler");
+			t.setDaemon(true);
+			return t;
+		});
+	}
 
 	@Resource
 	private TcpConnectionManager tcpConnectionManager;
@@ -100,32 +108,37 @@ public class MessageBroadcaster {
 	 */
 	@PreDestroy
 	public void shutdown() {
+		long timeoutSeconds = serverConfig.getBroadcast().getShutdownTimeoutSeconds();
 		// 1. 先停调度器：让合并窗口内已排队的任务执行完，它们会把手上的广播交给线程池
-		broadcastScheduler.shutdown();
-		try {
-			if (!broadcastScheduler.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+		if (broadcastScheduler != null) {
+			broadcastScheduler.shutdown();
+			try {
+				if (!broadcastScheduler.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
+					broadcastScheduler.shutdownNow();
+				}
+			} catch (InterruptedException e) {
 				broadcastScheduler.shutdownNow();
+				Thread.currentThread().interrupt();
+				return;
 			}
-		} catch (InterruptedException e) {
-			broadcastScheduler.shutdownNow();
-			Thread.currentThread().interrupt();
-			return;
 		}
 		// 2. 再停线程池：不再接收新任务，等待在途推送全部发出
-		broadcastExecutor.shutdown();
-		try {
-			if (!broadcastExecutor.awaitTermination(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+		if (broadcastExecutor != null) {
+			broadcastExecutor.shutdown();
+			try {
+				if (!broadcastExecutor.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
+					broadcastExecutor.shutdownNow();
+				}
+			} catch (InterruptedException e) {
 				broadcastExecutor.shutdownNow();
+				Thread.currentThread().interrupt();
 			}
-		} catch (InterruptedException e) {
-			broadcastExecutor.shutdownNow();
-			Thread.currentThread().interrupt();
 		}
 	}
 
 	/** 提交广播任务；返回 false 表示容器正在关停、任务已被丢弃 */
 	private boolean submitBroadcast(Runnable task) {
-		if (broadcastExecutor.isShutdown()) return false;
+		if (broadcastExecutor == null || broadcastExecutor.isShutdown()) return false;
 		try {
 			broadcastExecutor.submit(task);
 			return true;
@@ -137,9 +150,9 @@ public class MessageBroadcaster {
 
 	/** 延迟调度合并广播；容器关停后不再接受新调度 */
 	private void scheduleBroadcast(Runnable task) {
-		if (broadcastScheduler.isShutdown()) return;
+		if (broadcastScheduler == null || broadcastScheduler.isShutdown()) return;
 		try {
-			broadcastScheduler.schedule(task, BROADCAST_MERGE_WINDOW_MS, TimeUnit.MILLISECONDS);
+			broadcastScheduler.schedule(task, broadcastMergeWindowMs, TimeUnit.MILLISECONDS);
 		} catch (RejectedExecutionException ignore) {
 			// 并发关停窗口内被拒绝，直接丢弃
 		}

@@ -3,8 +3,11 @@ package com.stgd.voice.server.component;
 import com.stgd.voice.model.entity.IpBlacklist;
 import com.stgd.voice.mapper.IpBlacklistMapper;
 import com.stgd.voice.ws.SystemLogPublisher;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.util.CharsetUtil;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.Resource;
@@ -93,6 +96,35 @@ public class IpBlacklistManager {
     /** 从 Netty ChannelHandlerContext 读取 IP 并判断是否被加入黑名单 */
     public boolean isBlack(ChannelHandlerContext ctx) {
         return ctx != null && isBlack(ctx.channel());
+    }
+
+    /** 命中黑名单时写出 TCP 拒绝文本并关闭连接；返回 true 表示已拒绝 */
+    public boolean rejectTcp(Channel ch) {
+        String reason = rejectReason(ch);
+        if (reason == null) return false;
+        ch.writeAndFlush(Unpooled.copiedBuffer((reason + "\n").getBytes(CharsetUtil.UTF_8)))
+                .addListener(ChannelFutureListener.CLOSE);
+        return true;
+    }
+
+    /** 命中黑名单时写出 HTTP 403 响应并关闭连接；返回 true 表示已拒绝 */
+    public boolean rejectHttp(Channel ch) {
+        String reason = rejectReason(ch);
+        if (reason == null) return false;
+        // 响应体可能含中文：Content-Length 必须使用 UTF-8 编码后的字节数，否则客户端会截断响应
+        byte[] body = reason.getBytes(CharsetUtil.UTF_8);
+        byte[] head = ("HTTP/1.1 403 Forbidden\r\n"
+                + "Content-Type: text/plain; charset=UTF-8\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Connection: close\r\n\r\n").getBytes(CharsetUtil.US_ASCII);
+        ch.writeAndFlush(Unpooled.wrappedBuffer(head, body)).addListener(ChannelFutureListener.CLOSE);
+        return true;
+    }
+
+    private String rejectReason(Channel ch) {
+        if (ch == null || !isBlack(ch)) return null;
+        String ip = getChannelIp(ch);
+        return "IP " + (ip == null ? "" : ip) + " 已被加入黑名单，连接已被拒绝";
     }
 
     /**
